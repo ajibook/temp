@@ -1,25 +1,113 @@
-$bytes = [System.IO.File]::ReadAllBytes("C:\Tools\SshNet\Renci.SshNet.dll")
-[void][System.Reflection.Assembly]::Load($bytes)
-# Paramètres de connexion
-$Server   = "192.168.1.10"
-$Port     = 22
-$User     = "utilisateur"
-$Password = "motdepasse"
+# ==============================================================================
+# Scanner Multi-Ports (22, 80, 443, 3389) "Zero-Footprint VDI" + Monitoring RAM
+# Compatible PowerShell 2.0 à 5.1+
+# ==============================================================================
 
-# Initialisation du client SSH
-$ssh = New-Object Renci.SshNet.SshClient($Server, $Port, $User, $Password)
+$Prefix16   = "192.168"              # Préfixe de votre réseau (10.24.x.x)
+$StartThird = 0                  # TEST RAPIDE : 108 (mettre 0 pour tout le /16)
+$EndThird   = 255                  # TEST RAPIDE : 108 (mettre 255 pour tout le /16)
+$Ports      = @(22, 3389) # Liste des ports à scanner
+$TimeoutMs  = 150                  # Délai max par tentative en ms
+$BatchSize  = 64                   # Max 96 sockets simultanés en RAM
+$OutputFile = "C:\Tools\SshNet\open_ports.csv"
 
-try {
-    $ssh.Connect()
-    if ($ssh.IsConnected) {
-        $cmd = $ssh.RunCommand("uname -a")
-        Write-Output "Sortie : $($cmd.Result)"
-        if ($cmd.Error) {
-            Write-Warning "Erreur : $($cmd.Error)"
+# 1. Préparation du fichier CSV de sortie en temps réel
+$OutDir = Split-Path -Parent $OutputFile
+if (-not (Test-Path $OutDir)) {
+    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+}
+"IP;Port" | Out-File -FilePath $OutputFile -Encoding ASCII
+
+# 2. Initialisation des compteurs et du processus courant pour suivi RAM
+$CurrentProc = [System.Diagnostics.Process]::GetCurrentProcess()
+$FoundCount  = 0
+$TotalSlices = ($EndThird - $StartThird) + 1
+$SliceIndex  = 0
+$Sw          = [System.Diagnostics.Stopwatch]::StartNew()
+
+# 3. Boucle principale par sous-réseau /24
+for ($third = $StartThird; $third -le $EndThird; $third++) {
+    $SliceIndex++
+    $Percent = [int](($SliceIndex / $TotalSlices) * 100)
+
+    # Rafraîchissement des métriques processus et calcul de la RAM actuelle (WorkingSet)
+    $CurrentProc.Refresh()
+    $RamMo  = [Math]::Round(($CurrentProc.WorkingSet64 / 1MB), 1)
+    $Status = "Sous-reseau : $Prefix16.$third.0/24 ($SliceIndex/$TotalSlices) | Trouves : $FoundCount | RAM : $RamMo Mo"
+
+    Write-Progress -Activity "Scan Multi-Ports ($($Ports -join ', ')) sur $Prefix16.0.0/16" -Status $Status -PercentComplete $Percent
+
+    # Construction de la liste des couples (IP, Port) pour ce /24
+    $Targets = New-Object System.Collections.ArrayList
+    for ($fourth = 1; $fourth -le 254; $fourth++) {
+        $ip = "$Prefix16.$third.$fourth"
+        foreach ($p in $Ports) {
+            [void]$Targets.Add(@($ip, $p))
         }
     }
+
+    # Traitement par petits lots de $BatchSize sockets simultanés
+    for ($i = 0; $i -lt $Targets.Count; $i += $BatchSize) {
+        $endIdx  = [Math]::Min($i + $BatchSize - 1, $Targets.Count - 1)
+        $Sockets = New-Object System.Collections.ArrayList
+
+        # Lancement non bloquant des sockets du lot
+        for ($j = $i; $j -le $endIdx; $j++) {
+            $ip   = $Targets[$j][0]
+            $port = $Targets[$j][1]
+            $tcp  = New-Object System.Net.Sockets.TcpClient
+            try {
+                $iar = $tcp.BeginConnect($ip, $port, $null, $null)
+                [void]$Sockets.Add(@($ip, $port, $tcp, $iar))
+            }
+            catch {
+                $tcp.Close()
+            }
+        }
+
+        # Attente unique pour tout le lot en parallèle
+        Start-Sleep -Milliseconds $TimeoutMs
+
+        # Vérification des connexions établies et fermeture immédiate des sockets
+        foreach ($item in $Sockets) {
+            $ip   = $item[0]
+            $port = $item[1]
+            $tcp  = $item[2]
+            $iar  = $item[3]
+            try {
+                if ($tcp.Connected) {
+                    $tcp.EndConnect($iar)
+                    $FoundCount++
+                    Write-Host "[+] $ip : port $port OUVERT" -ForegroundColor Green
+                    Add-Content -Path $OutputFile -Value "$ip;$port"
+                }
+            }
+            catch {}
+            finally {
+                if ($iar -and $iar.AsyncWaitHandle) {
+                    $iar.AsyncWaitHandle.Close()
+                }
+                $tcp.Close()
+            }
+        }
+
+        $Sockets.Clear()
+    }
+
+    $Targets.Clear()
+
+    # Nettoyage mémoire forcé et micro-pause réseau tous les 16 sous-réseaux
+    if (($SliceIndex % 16) -eq 0) {
+        [System.GC]::Collect()
+        Start-Sleep -Milliseconds 50
+    }
 }
-finally {
-    if ($ssh.IsConnected) { $ssh.Disconnect() }
-    $ssh.Dispose()
-}
+
+# 4. Fin propre et affichage du bilan
+Write-Progress -Activity "Scan Multi-Ports ($($Ports -join ', ')) sur $Prefix16.0.0/16" -Completed
+$Sw.Stop()
+
+$CurrentProc.Refresh()
+$FinalRamMo = [Math]::Round(($CurrentProc.WorkingSet64 / 1MB), 1)
+
+Write-Output "`nScan termine en $($Sw.Elapsed.ToString('mm\:ss')) - $FoundCount port(s) ouvert(s) sauvegarde(s) dans $OutputFile (RAM finale : $FinalRamMo Mo)"
