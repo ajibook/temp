@@ -1,0 +1,25 @@
+$bytes = [System.IO.File]::ReadAllBytes("C:\Tools\SshNet\Renci.SshNet.dll")
+[void][System.Reflection.Assembly]::Load($bytes)
+# Paramètres de connexion
+$Server   = "192.168.1.10"
+$Port     = 22
+$User     = "utilisateur"
+$Password = "motdepasse"
+
+# Initialisation du client SSH
+$ssh = New-Object Renci.SshNet.SshClient($Server, $Port, $User, $Password)
+
+try {
+    $ssh.Connect()
+    if ($ssh.IsConnected) {
+        $cmd = $ssh.RunCommand("uname -a")
+        Write-Output "Sortie : $($cmd.Result)"
+        if ($cmd.Error) {
+            Write-Warning "Erreur : $($cmd.Error)"
+        }
+    }
+}
+finally {
+    if ($ssh.IsConnected) { $ssh.Disconnect() }
+    $ssh.Dispose()
+}
